@@ -6,76 +6,31 @@ import dev.lu15.voicechat.network.minecraft.Group;
 import dev.lu15.voicechat.network.minecraft.VoiceState;
 import dev.lu15.voicechat.network.minecraft.packets.clientbound.*;
 import dev.lu15.voicechat.network.minecraft.packets.serverbound.HandshakePacket;
-import dev.lu15.voicechat.network.minecraft.packets.serverbound.UpdateStatePacket;
 import dev.lu15.voicechat.network.voice.encryption.Secret;
+import dev.lu15.voicechat.network.voice.encryption.SecretUtilities;
 import dev.lu15.voicechat.network.voice.packets.AuthenticatePacket;
+import dev.lu15.voicechat.network.voice.packets.KeepAlivePacket;
 import dev.lu15.voicechat.network.voice.packets.YouHereBroPacket;
 import net.kyori.adventure.key.Key;
-import net.minestom.server.instance.Instance;
 import net.minestom.server.network.NetworkBuffer;
 import net.minestom.server.network.packet.server.common.PluginMessagePacket;
+import net.minestom.server.registry.RegistryKey;
 import net.minestom.testing.Collector;
-import net.minestom.testing.Env;
 import net.minestom.testing.EnvTest;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 @EnvTest
-final class VoiceChatTests {
+final class VoiceChatTests extends VoiceChatTest {
 
+    private static final int AUTHENTICATION_ACKNOWLEDGED = 0x6;
+    private static final int KEEP_ALIVE = 0x8;
     private static final int YEA_IM_HERE = 0xA;
-
-    private final List<TestClient> clients = new ArrayList<>();
-    private Env env;
-    private Instance instance;
-    private int port;
-    private VoiceChat voicechat;
-
-    @BeforeEach
-    void setup(Env env) throws IOException {
-        this.env = env;
-        this.instance = env.createFlatInstance();
-        this.port = TestClient.freeUdpPort();
-        this.voicechat = VoiceChat.builder("127.0.0.1", this.port).groups(true).enable();
-    }
-
-    @AfterEach
-    void cleanup() {
-        this.clients.forEach(TestClient::close);
-    }
-
-    private TestClient join(String name) throws Exception {
-        TestClient client = new TestClient(this.env, this.instance, name, this.port);
-        this.clients.add(client);
-        client.sendMessage(new HandshakePacket(VoiceChat.COMPATIBILITY_VERSION));
-        client.sendMessage(new UpdateStatePacket(false));
-        return client;
-    }
-
-    private TestClient connect(String name) throws Exception {
-        TestClient client = this.join(name);
-        assertTrue(client.authenticate(), "could not connect");
-        return client;
-    }
-
-    private static VoiceState state(TestClient client) {
-        return client.player.getTag(Tags.PLAYER_STATE);
-    }
-
-    private static List<VoiceState> states(Collector<PluginMessagePacket> packets) {
-        return TestClient.messages(packets, VoiceStateUpdatedPacket.IDENTIFIER).stream()
-                .map(data -> VoiceStateUpdatedPacket.SERIALIZER.read(NetworkBuffer.wrap(data, 0, data.length)).state())
-                .toList();
-    }
 
     @Test
     void playerCannotKickOthersWithTheirUuid() throws Exception {
@@ -87,6 +42,113 @@ final class VoiceChatTests {
         // packets are processed in order, so the forged packet has been processed when this one is acknowledged
         assertTrue(attacker.authenticate());
         assertTrue(victim.player.getPlayerConnection().isOnline());
+    }
+
+    @Test
+    void handshakeSendsTheConfiguredSettings() throws Exception {
+        this.voicechat.createManagedGroup("group", Group.Type.NORMAL, null, true, false);
+        TestClient client = this.connect("client");
+        Collector<PluginMessagePacket> packets = client.track();
+
+        client.sendMessage(new HandshakePacket(VoiceChat.COMPATIBILITY_VERSION));
+
+        List<PluginMessagePacket> received = packets.collect();
+        byte[] data = received.stream()
+                .filter(packet -> packet.channel().equals(HandshakeAcknowledgePacket.IDENTIFIER.asString()))
+                .findFirst().orElseThrow().data();
+        assertEquals(
+                new HandshakeAcknowledgePacket(client.secret(), this.port, client.player.getUuid(), Codec.VOIP,
+                        1024, 48, 1000, true, "", false),
+                HandshakeAcknowledgePacket.SERIALIZER.read(NetworkBuffer.wrap(data, 0, data.length))
+        );
+        assertTrue(received.stream().anyMatch(p -> p.channel().equals(GroupCreatedPacket.IDENTIFIER.asString())));
+    }
+
+    @Test
+    void incompatibleClientDoesNotReceiveASecret() throws Exception {
+        TestClient client = this.join("client");
+        SecretUtilities.setSecret(client.player, null);
+
+        client.sendMessage(new HandshakePacket(VoiceChat.COMPATIBILITY_VERSION - 1));
+
+        assertNull(client.secret());
+    }
+
+    @Test
+    void wrongSecretIsNotAcknowledged() throws Exception {
+        this.connect("other"); // makes sure that the server is ready
+        TestClient client = this.join("client");
+
+        client.sendVoice(new AuthenticatePacket(client.player.getUuid(), Secret.generate()));
+
+        assertFalse(client.receivesVoice(AUTHENTICATION_ACKNOWLEDGED));
+        assertFalse(client.player.hasTag(Tags.VOICE_CLIENT));
+        assertTrue(client.player.getPlayerConnection().isOnline());
+    }
+
+    @Test
+    void invalidPacketsAreIgnored() throws Exception {
+        TestClient client = this.connect("client");
+
+        client.sendRaw(new byte[0]);
+        client.sendRaw(new byte[]{1, 2, 3});
+        byte[] tampered = client.encode(new KeepAlivePacket());
+        tampered[tampered.length - 1] ^= 1;
+        client.sendRaw(tampered);
+
+        assertTrue(client.authenticate());
+    }
+
+    @Test
+    void keepAlivesAreExchanged() throws Exception {
+        TestClient client = this.connect("client");
+        long old = System.currentTimeMillis() - 5000;
+        client.player.setTag(Tags.LAST_KEEP_ALIVE, old);
+
+        assertTrue(client.receivesVoice(KEEP_ALIVE));
+        client.sendVoice(new KeepAlivePacket());
+
+        TestClient.await("keepalive", () -> client.player.getTag(Tags.LAST_KEEP_ALIVE) > old);
+    }
+
+    @Test
+    void connectingPlayerReceivesTheStatesOfOthers() throws Exception {
+        TestClient other = this.connect("other");
+        TestClient client = this.connect("client");
+        Collector<PluginMessagePacket> packets = client.track();
+
+        client.sendVoice(new YouHereBroPacket());
+        assertTrue(client.receivesVoice(YEA_IM_HERE));
+        assertTrue(client.authenticate());
+
+        byte[] data = TestClient.messages(packets, VoiceStatesUpdatedPacket.IDENTIFIER).getFirst();
+        assertEquals(
+                List.of(state(other)),
+                VoiceStatesUpdatedPacket.SERIALIZER.read(NetworkBuffer.wrap(data, 0, data.length)).states()
+        );
+    }
+
+    @Test
+    void connectedPlayersReceiveCategoryChanges() throws Exception {
+        TestClient client = this.connect("client");
+        TestClient unconnected = this.join("unconnected");
+        Collector<PluginMessagePacket> packets = client.track();
+        Collector<PluginMessagePacket> ignored = unconnected.track();
+        Category category = new Category("Test", null, null, null, null);
+
+        RegistryKey<Category> key = this.voicechat.addCategory(VoiceChat.key("test"), category);
+        this.voicechat.addCategory(VoiceChat.key("test"), category); // replaces the previous category
+        assertEquals(1, this.voicechat.getCategories().size());
+        assertTrue(this.voicechat.removeCategory(key));
+        assertFalse(this.voicechat.removeCategory(key));
+
+        String add = CategoryAddedPacket.IDENTIFIER.asString();
+        String remove = CategoryRemovedPacket.IDENTIFIER.asString();
+        assertEquals(
+                List.of(add, remove, add, remove),
+                packets.collect().stream().map(PluginMessagePacket::channel).toList()
+        );
+        assertEquals(List.of(), ignored.collect());
     }
 
     @Test
@@ -134,7 +196,7 @@ final class VoiceChatTests {
         assertEquals(1, TestClient.messages(packets, HandshakeAcknowledgePacket.IDENTIFIER).size());
         assertEquals(
                 List.of(true, false),
-                states(observed).stream().filter(s -> s.name().equals("client")).map(VoiceState::disconnected).toList()
+                states(observed).stream().filter(s -> s.uuid().equals(client.player.getUuid())).map(VoiceState::disconnected).toList()
         );
     }
 
