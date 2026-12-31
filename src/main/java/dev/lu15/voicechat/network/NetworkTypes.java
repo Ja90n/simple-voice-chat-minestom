@@ -73,6 +73,10 @@ public final class NetworkTypes {
             @Override
             public Collection<T> read(@NotNull NetworkBuffer buffer) {
                 int size = buffer.read(NetworkBuffer.INT);
+                // never trust the size, allocating a huge list results in an OutOfMemoryError which stops the server.
+                // every element is at least a single byte
+                if (size < 0 || size > buffer.readableBytes())
+                    throw new IllegalArgumentException("invalid collection size: " + size);
                 List<T> list = new ArrayList<>(size);
                 for (int i = 0; i < size; i++) list.add(buffer.read(backend));
                 return list;

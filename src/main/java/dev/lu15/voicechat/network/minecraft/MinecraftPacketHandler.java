@@ -1,7 +1,6 @@
 package dev.lu15.voicechat.network.minecraft;
 
 import dev.lu15.voicechat.VoiceChat;
-import dev.lu15.voicechat.network.minecraft.packets.clientbound.*;
 import dev.lu15.voicechat.network.minecraft.packets.serverbound.*;
 import net.kyori.adventure.key.Key;
 import net.minestom.server.network.NetworkBuffer;
@@ -17,18 +16,8 @@ public final class MinecraftPacketHandler {
     private final @NotNull Map<Key, NetworkBuffer.Type<Packet<?>>> serializers = new HashMap<>();
 
     public MinecraftPacketHandler() {
-        // clientbound
-        this.register(HandshakeAcknowledgePacket.IDENTIFIER, HandshakeAcknowledgePacket.SERIALIZER);
-        this.register(VoiceStateRemovedPacket.IDENTIFIER, VoiceStateRemovedPacket.SERIALIZER);
-        this.register(VoiceStateUpdatedPacket.IDENTIFIER, VoiceStateUpdatedPacket.SERIALIZER);
-        this.register(VoiceStatesUpdatedPacket.IDENTIFIER, VoiceStatesUpdatedPacket.SERIALIZER);
-        this.register(GroupCreatedPacket.IDENTIFIER, GroupCreatedPacket.SERIALIZER);
-        this.register(GroupChangedPacket.IDENTIFIER, GroupChangedPacket.SERIALIZER);
-        this.register(GroupRemovedPacket.IDENTIFIER, GroupRemovedPacket.SERIALIZER);
-        this.register(CategoryAddedPacket.IDENTIFIER, CategoryAddedPacket.SERIALIZER);
-        this.register(CategoryAddedPacket.IDENTIFIER, CategoryAddedPacket.SERIALIZER);
-
-        // serverbound
+        // only serverbound packets are registered, because clients must not be able to make
+        // the server read clientbound packets. writing uses the serializer of the packet itself
         this.register(HandshakePacket.IDENTIFIER, HandshakePacket.SERIALIZER);
         this.register(UpdateStatePacket.IDENTIFIER, UpdateStatePacket.SERIALIZER);
         this.register(JoinGroupPacket.IDENTIFIER, JoinGroupPacket.SERIALIZER);

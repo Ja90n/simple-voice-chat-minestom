@@ -10,8 +10,6 @@ import dev.lu15.voicechat.network.minecraft.VoiceState;
 import dev.lu15.voicechat.network.minecraft.packets.clientbound.VoiceStatesUpdatedPacket;
 import dev.lu15.voicechat.network.voice.encryption.SecretUtilities;
 import dev.lu15.voicechat.network.voice.packets.*;
-import net.kyori.adventure.text.Component;
-import net.minestom.server.MinecraftServer;
 import net.minestom.server.entity.Player;
 import net.minestom.server.event.Event;
 import net.minestom.server.event.EventDispatcher;
@@ -26,13 +24,14 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.SocketAddress;
 import java.net.SocketException;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 public final class VoiceServer {
@@ -42,35 +41,49 @@ public final class VoiceServer {
     private final @NotNull VoiceSocket socket = new VoiceSocket();
     private final @NotNull VoicePacketHandler packetHandler = new VoicePacketHandler();
     private final @NotNull BlockingQueue<RawPacket> packetQueue = new LinkedBlockingQueue<>();
-    private final @NotNull Map<SocketAddress, Player> connections = new HashMap<>();
+    private final @NotNull Map<SocketAddress, Player> connections = new ConcurrentHashMap<>();
 
     private final @NotNull VoiceChat voiceChat;
     private final @NotNull InetAddress address;
     private final @NotNull GroupManager groupManager;
     private final int port;
     private final int distance;
+    private final @NotNull Consumer<Player> connectHandler;
+    private final @NotNull Consumer<Player> timeoutHandler;
 
-    private boolean running;
+    private volatile boolean running;
     private long lastKeepAlive;
 
+    /**
+     * @param connectHandler called when a player has authenticated their voice connection
+     * @param timeoutHandler called after the voice connection of a player has been removed, because it timed out
+     */
     public VoiceServer(@NotNull VoiceChat voiceChat,
                        @NotNull InetAddress address,
                        @NotNull EventNode<Event> eventNode,
                        @NotNull GroupManager groupManager,
                        int port,
-                       int distance) {
+                       int distance,
+                       @NotNull Consumer<Player> connectHandler,
+                       @NotNull Consumer<Player> timeoutHandler) {
         this.voiceChat = voiceChat;
         this.address = address;
         this.port = port;
         this.distance = distance;
         this.groupManager = groupManager;
+        this.connectHandler = connectHandler;
+        this.timeoutHandler = timeoutHandler;
         eventNode.addListener(
-                PlayerDisconnectEvent.class, event -> {
-                    Player player = event.getPlayer();
-                    if (!player.hasTag(Tags.VOICE_CLIENT)) return;
-                    this.connections.remove(player.getTag(Tags.VOICE_CLIENT));
-                }
+                PlayerDisconnectEvent.class, event -> this.disconnect(event.getPlayer())
         );
+    }
+
+    /**
+     * Forgets the voice connection of a player, they will have to authenticate again.
+     */
+    public void disconnect(@NotNull Player player) {
+        SocketAddress address = player.getAndSetTag(Tags.VOICE_CLIENT, null);
+        if (address != null) this.connections.remove(address, player);
     }
 
     public void start() {
@@ -123,8 +136,11 @@ public final class VoiceServer {
                 RawPacket rawPacket = this.packetQueue.poll(10, TimeUnit.MILLISECONDS);
                 if (rawPacket == null) continue;
 
-                VoicePacket<?> packet = this.packetHandler.read(rawPacket);
-                if (packet == null) continue;
+                VoicePacketHandler.ReceivedPacket received = this.packetHandler.read(rawPacket);
+                if (received == null) continue;
+
+                Player player = received.sender();
+                VoicePacket<?> packet = received.packet();
 
                 if (System.currentTimeMillis() - rawPacket.timestamp() > packet.ttl()) {
                     LOGGER.error("dropping expired voice packet: {}", packet);
@@ -132,9 +148,9 @@ public final class VoiceServer {
                 }
 
                 if (packet instanceof AuthenticatePacket auth) {
-                    Player player = MinecraftServer.getConnectionManager().getOnlinePlayerByUuid(auth.player());
-                    if (player == null) {
-                        LOGGER.warn("received authentication packet from unknown player: {}", auth.player());
+                    // players can only authenticate themselves
+                    if (!auth.player().equals(player.getUuid())) {
+                        LOGGER.warn("received authentication packet for {} from {}", auth.player(), player.getUsername());
                         continue;
                     }
                     this.handle(player, auth, rawPacket.address());
@@ -142,8 +158,7 @@ public final class VoiceServer {
                 }
 
                 SocketAddress address = rawPacket.address();
-                Player player = this.connections.get(address);
-                if (player == null) {
+                if (!player.equals(this.connections.get(address))) {
                     LOGGER.warn("received voice packet from unknown address: {}", address);
                     continue;
                 }
@@ -191,31 +206,38 @@ public final class VoiceServer {
     private void checkKeepAlives() {
         long time = System.currentTimeMillis();
 
-        Map.copyOf(this.connections).forEach((address, player) -> {
+        this.connections.forEach((address, player) -> {
             if (time - player.getTag(Tags.LAST_KEEP_ALIVE) > 1000 * 10) { // todo: make this configurable
-                // todo: will the client be trying to reconnect?
-                LOGGER.warn("player {} did not send keepalive packet", player.getUsername());
-                player.kick(Component.text("Simple Voice Chat | Connection timed out.")); // todo: remove me, i'm a library
-                this.connections.remove(address);
+                LOGGER.info("voice connection of player {} timed out", player.getUsername());
+                this.connections.remove(address, player);
+                this.disconnect(player);
+                this.timeoutHandler.accept(player);
             } else this.write(player, new KeepAlivePacket());
         });
     }
 
     private void handle(@NotNull Player player, @NotNull AuthenticatePacket packet, @NotNull SocketAddress address) {
-        if (this.connections.containsKey(address)) {
-            LOGGER.warn("received duplicate authentication packet from {}", address);
+        Player connected = this.connections.get(address);
+        if (connected != null && !connected.equals(player)) {
+            LOGGER.warn("received authentication packet from {}, but {} is already used by {}",
+                    player.getUsername(), address, connected.getUsername());
             return;
         }
 
         if (!packet.secret().equals(SecretUtilities.getSecret(player))) {
             LOGGER.warn("received invalid secret from {}", player.getUsername());
-            player.kick(Component.text("Simple Voice Chat | Received incorrect secret, please rejoin."));
             return;
         }
 
         player.setTag(Tags.LAST_KEEP_ALIVE, System.currentTimeMillis());
-        player.setTag(Tags.VOICE_CLIENT, address);
-        this.connections.put(address, player);
+        if (connected == null) {
+            this.disconnect(player); // the address of the player might have changed
+            player.setTag(Tags.VOICE_CLIENT, address);
+            this.connections.put(address, player);
+            this.connectHandler.accept(player);
+        }
+
+        // clients keep authenticating until they receive an acknowledgement, which can get lost
         this.write(player, new AuthenticationAcknowledgedPacket());
     }
 
@@ -239,8 +261,12 @@ public final class VoiceServer {
 
     private void handle(@NotNull Player player, @NotNull MicrophonePacket packet) {
         PlayerMicrophoneEvent event = new PlayerMicrophoneEvent(player, packet.data(), this.distance);
-        VoiceState oldState = player.getTag(Tags.PLAYER_STATE);
-        if (oldState.group() == null) {
+        VoiceState state = player.getTag(Tags.PLAYER_STATE);
+        if (state == null) return;
+
+        // the group can be removed by another thread, the player isn't in a group anymore when that happens
+        Group group = state.group() != null ? this.groupManager.getGroup(state.group()) : null;
+        if (group == null) {
             EventDispatcher.callCancellable(
                     event, () -> {
                         PlayerSoundPacket soundPacket = new PlayerSoundPacket(
@@ -255,15 +281,12 @@ public final class VoiceServer {
 
                         event.getSoundSelector().canHear(player).stream().filter(p -> {
                             if (p.equals(player)) return false;
-                            VoiceState voiceState = p.getTag(Tags.PLAYER_STATE);
-                            if (voiceState != null && voiceState.group() != null && this.groupManager.getGroup(
-                                    voiceState.group()).type() == Group.Type.ISOLATED) return false;
+                            if (this.isIsolated(p)) return false;
                             return !p.hasTag(Tags.PLAYER_STATE) || !p.getTag(Tags.PLAYER_STATE).disabled();
                         }).forEach(p -> this.write(p, soundPacket));
                     }
             );
         } else {
-            Group group = this.groupManager.getGroup(player);
             switch (group.type()) {
                 case NORMAL, ISOLATED -> {
                     EventDispatcher.callCancellable(
@@ -275,7 +298,7 @@ public final class VoiceServer {
                                         packet.sequenceNumber(),
                                         SoundSources.GROUP
                                 );
-                                this.groupManager.getPlayers(group).stream().filter(p -> {
+                                this.playersIn(group).stream().filter(p -> {
                                     if (p.equals(player)) return false;
                                     return !p.hasTag(Tags.PLAYER_STATE) || !p.getTag(Tags.PLAYER_STATE).disabled();
                                 }).forEach(p -> this.write(p, soundPacket));
@@ -302,16 +325,14 @@ public final class VoiceServer {
                                         SoundSources.GROUP
                                 );
 
-                                List<Player> groupPlayers = this.groupManager.getPlayers(group).stream().filter(p -> {
+                                List<Player> groupPlayers = this.playersIn(group).stream().filter(p -> {
                                     if (p.equals(player)) return false;
                                     return !p.hasTag(Tags.PLAYER_STATE) || !p.getTag(Tags.PLAYER_STATE).disabled();
                                 }).toList();
                                 List<Player> players = event.getSoundSelector().canHear(player).stream().filter(p -> {
                                     if (p.equals(player)) return false;
                                     if (groupPlayers.contains(p)) return false;
-                                    VoiceState voiceState = p.getTag(Tags.PLAYER_STATE);
-                                    if (voiceState != null && voiceState.group() != null && this.groupManager.getGroup(
-                                            voiceState.group()).type() == Group.Type.ISOLATED) return false;
+                                    if (this.isIsolated(p)) return false;
                                     return !p.hasTag(Tags.PLAYER_STATE) || !p.getTag(Tags.PLAYER_STATE).disabled();
                                 }).toList();
                                 groupPlayers.forEach(p -> this.write(p, soundPacketGroup));
@@ -321,6 +342,19 @@ public final class VoiceServer {
                 }
             }
         }
+    }
+
+    private boolean isIsolated(@NotNull Player player) {
+        VoiceState state = player.getTag(Tags.PLAYER_STATE);
+        if (state == null || state.group() == null) return false;
+
+        Group group = this.groupManager.getGroup(state.group());
+        return group != null && group.type() == Group.Type.ISOLATED;
+    }
+
+    private @NotNull List<Player> playersIn(@NotNull Group group) {
+        List<Player> players = this.groupManager.getPlayers(group);
+        return players != null ? players : List.of();
     }
 
     private void handle(@NotNull Player player, @NotNull KeepAlivePacket ignored) {

@@ -14,8 +14,9 @@ import net.minestom.server.entity.Player;
 import net.minestom.server.event.Event;
 import net.minestom.server.event.EventDispatcher;
 import net.minestom.server.event.EventNode;
+import net.minestom.server.event.player.PlayerDisconnectEvent;
 import net.minestom.server.event.player.PlayerPluginMessageEvent;
-import net.minestom.server.registry.DynamicRegistry;
+import net.minestom.server.network.ConnectionState;
 import net.minestom.server.registry.RegistryKey;
 import net.minestom.server.utils.PacketSendingUtils;
 import org.jetbrains.annotations.NotNull;
@@ -27,13 +28,15 @@ import org.slf4j.LoggerFactory;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.*;
+import java.util.function.UnaryOperator;
 
 final class VoiceChatImpl implements VoiceChat {
 
     private static final @NotNull Logger LOGGER = LoggerFactory.getLogger(VoiceChatImpl.class);
 
     private final @NotNull MinecraftPacketHandler packetHandler = new MinecraftPacketHandler();
-    private final @NotNull DynamicRegistry<Category> categories = DynamicRegistry.create(Key.key("voicechat:categories"));
+    // this isn't a minestom registry, because those can't be changed after the server has been started
+    private final @NotNull Map<Key, Category> categories = Collections.synchronizedMap(new LinkedHashMap<>());
 
     private final @NotNull VoiceServer server;
     private final int port;
@@ -67,13 +70,18 @@ final class VoiceChatImpl implements VoiceChat {
         this.keepalive = keepalive;
         this.recording = recording;
 
-        // minestom doesn't allow removal of items from registries by default, so
-        // we have to enable this feature to allow for the removal of categories
-        System.setProperty("minestom.registry.unsafe-ops", "true");
-
         EventNode<Event> voiceServerEventNode = EventNode.all("voice-server");
         eventNode.addChild(voiceServerEventNode);
-        this.server = new VoiceServer(this, address, voiceServerEventNode, this.groupManager, port, distance);
+        this.server = new VoiceServer(
+                this,
+                address,
+                voiceServerEventNode,
+                this.groupManager,
+                port,
+                distance,
+                player -> this.setDisconnected(player, false),
+                this::reconnect
+        );
 
         this.server.start();
         LOGGER.info("voice server started on {}:{}", address, port);
@@ -117,13 +125,74 @@ final class VoiceChatImpl implements VoiceChat {
         // send existing categories to newly joining players
         eventNode.addListener(
                 PlayerJoinVoiceChatEvent.class, event -> {
-                    for (Category category : this.categories.values()) {
-                        RegistryKey<Category> key = this.categories.getKey(category);
-                        if (key == null) throw new IllegalStateException("category not found in registry");
-                        this.sendPacket(event.getPlayer(), new CategoryAddedPacket(key.key().namespace(), category));
+                    Map<Key, Category> categories;
+                    synchronized (this.categories) {
+                        categories = new LinkedHashMap<>(this.categories);
                     }
+                    categories.forEach((id, category) ->
+                            this.sendPacket(event.getPlayer(), new CategoryAddedPacket(id, category)));
                 }
         );
+
+        eventNode.addListener(PlayerDisconnectEvent.class, event -> this.handleDisconnect(event.getPlayer()));
+    }
+
+    private void handleDisconnect(@NotNull Player player) {
+        VoiceState state = player.getAndSetTag(Tags.PLAYER_STATE, null);
+        if (state == null) return;
+
+        this.groupManager.leaveGroup(player);
+        this.checkAndAutoRemoveGroup(state.group());
+        PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new VoiceStateRemovedPacket(player.getUuid())));
+    }
+
+    /**
+     * Atomically updates the voice state of a player, because it is changed by both the Minecraft threads and the voice thread.
+     */
+    private void updateState(@NotNull Player player, @NotNull UnaryOperator<@Nullable VoiceState> operator) {
+        VoiceState state = player.updateAndGetTag(Tags.PLAYER_STATE, operator);
+        if (state == null) return;
+
+        PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new VoiceStateUpdatedPacket(state)));
+        EventDispatcher.call(new PlayerUpdateVoiceStateEvent(player, state));
+    }
+
+    private void setGroupState(@NotNull Player player, @Nullable UUID group) {
+        VoiceState state = player.updateAndGetTag(Tags.PLAYER_STATE, old -> old == null ? null : new VoiceState(
+                old.disabled(),
+                old.disconnected(),
+                old.uuid(),
+                old.name(),
+                group
+        ));
+        if (state == null) return;
+
+        PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new VoiceStateUpdatedPacket(state)));
+        this.sendPacket(player, new GroupChangedPacket(group, false));
+    }
+
+    private void setDisconnected(@NotNull Player player, boolean disconnected) {
+        VoiceState current = player.getTag(Tags.PLAYER_STATE);
+        if (current == null || current.disconnected() == disconnected) return;
+
+        this.updateState(player, state -> state == null ? null : new VoiceState(
+                state.disabled(),
+                disconnected,
+                state.uuid(),
+                state.name(),
+                state.group()
+        ));
+    }
+
+    /**
+     * Called when a voice connection has timed out. Clients start a new voice connection when they receive a new secret.
+     */
+    private void reconnect(@NotNull Player player) {
+        this.setDisconnected(player, true);
+
+        // players that are being configured request a new secret themselves when they enter the world
+        if (!player.isOnline() || player.getPlayerConnection().getClientState() != ConnectionState.PLAY) return;
+        this.initializeConnection(player);
     }
 
     private void handle(@NotNull Player player, @NotNull HandshakePacket packet) {
@@ -132,11 +201,17 @@ final class VoiceChatImpl implements VoiceChat {
             return;
         }
 
+        // clients request a new secret every time they join a world, for example after being
+        // sent back to the configuration phase. they have closed their old connection by then
         if (SecretUtilities.hasSecret(player)) {
-            LOGGER.warn("player {} already has a secret", player.getUsername());
-            return;
+            this.server.disconnect(player);
+            this.setDisconnected(player, true);
         }
 
+        this.initializeConnection(player);
+    }
+
+    private void initializeConnection(@NotNull Player player) {
         PlayerHandshakeVoiceChatEvent event = new PlayerHandshakeVoiceChatEvent(
                 player,
                 SecretUtilities.generateSecret()
@@ -161,25 +236,26 @@ final class VoiceChatImpl implements VoiceChat {
                     this.groupManager.getGroups()
                             .forEach((group) -> player.sendPacket(this.packetHandler.write(new GroupCreatedPacket(
                                     group))));
+
+                    // clients forget their own group when they join a world
+                    VoiceState state = player.getTag(Tags.PLAYER_STATE);
+                    if (state != null && state.group() != null)
+                        this.sendPacket(player, new GroupChangedPacket(state.group(), false));
                 }
         );
+
+        // a secret from an earlier handshake must not be usable anymore
+        if (event.isCancelled()) SecretUtilities.setSecret(player, null);
     }
 
     private void handle(@NotNull Player player, @NotNull UpdateStatePacket packet) {
-        // todo: set state when players disconnect from voice chat server - NOT when they disconnect from the minecraft server
-        VoiceState oldState = player.getTag(Tags.PLAYER_STATE);
-        UUID group = oldState == null ? null : oldState.group();
-        VoiceState state = new VoiceState(
+        this.updateState(player, state -> new VoiceState(
                 packet.disabled(),
-                false,
+                !player.hasTag(Tags.VOICE_CLIENT),
                 player.getUuid(),
                 player.getUsername(),
-                group
-        );
-        player.setTag(Tags.PLAYER_STATE, state);
-        PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new VoiceStateUpdatedPacket(state)));
-
-        EventDispatcher.call(new PlayerUpdateVoiceStateEvent(player, state));
+                state == null ? null : state.group()
+        ));
     }
 
     private void handle(@NotNull Player player, @NotNull CreateGroupPacket packet) {
@@ -269,28 +345,30 @@ final class VoiceChatImpl implements VoiceChat {
 
     @Override
     public @NotNull @Unmodifiable Collection<Category> getCategories() {
-        return Collections.unmodifiableCollection(this.categories.values());
+        synchronized (this.categories) {
+            return List.copyOf(this.categories.values());
+        }
     }
 
     @Override
     public @NotNull RegistryKey<Category> addCategory(@NotNull Key id, @NotNull Category category) {
-        Category existing = this.categories.get(id);
-        RegistryKey<Category> key = this.categories.register(id, category);
+        // creating the packet validates the category, so this has to be done before it is added
+        CategoryAddedPacket packet = new CategoryAddedPacket(id, category);
+        Category existing = this.categories.put(id, category);
 
         for (Player player : MinecraftServer.getConnectionManager().getOnlinePlayers()) {
             if (!player.hasTag(Tags.VOICE_CLIENT)) continue;
 
             if (existing != null) this.sendPacket(player, new CategoryRemovedPacket(id));
-            this.sendPacket(player, new CategoryAddedPacket(id, category));
+            this.sendPacket(player, packet);
         }
 
-        return key;
+        return RegistryKey.of(id);
     }
 
     @Override
     public boolean removeCategory(@NotNull RegistryKey<Category> category) {
-        boolean removed = this.categories.remove(category.key());
-        if (!removed) return false;
+        if (this.categories.remove(category.key()) == null) return false;
 
         for (Player player : MinecraftServer.getConnectionManager().getOnlinePlayers()) {
             if (!player.hasTag(Tags.VOICE_CLIENT)) continue;
@@ -305,21 +383,14 @@ final class VoiceChatImpl implements VoiceChat {
         if (groupIdToCheck == null) return;
 
         Group groupObject = this.groupManager.getGroup(groupIdToCheck);
-        if (groupObject != null && !groupObject.persistent()) {
-            List<Player> playersInGroup = this.groupManager.getPlayers(groupIdToCheck);
-            if (playersInGroup == null || playersInGroup.isEmpty()) {
-                if (this.groupManager.hasGroup(groupIdToCheck)) {
-                    this.groupManager.removeGroup(groupIdToCheck);
-                    PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new GroupRemovedPacket(
-                            groupIdToCheck)));
-                    LOGGER.info(
-                            "Group '{}' ({}) auto-removed as it became empty and was not persistent.",
-                            groupObject.name(),
-                            groupIdToCheck
-                    );
-                }
-            }
-        }
+        if (groupObject == null || !this.groupManager.removeGroupIfAbandoned(groupIdToCheck)) return;
+
+        PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new GroupRemovedPacket(groupIdToCheck)));
+        LOGGER.info(
+                "Group '{}' ({}) auto-removed as it became empty and was not persistent.",
+                groupObject.name(),
+                groupIdToCheck
+        );
     }
 
     @Override
@@ -372,16 +443,7 @@ final class VoiceChatImpl implements VoiceChat {
         for (Player player : playersInGroupCopy) {
             VoiceState oldState = player.getTag(Tags.PLAYER_STATE);
             if (oldState != null && groupId.equals(oldState.group())) {
-                VoiceState newState = new VoiceState(
-                        oldState.disabled(),
-                        false,
-                        player.getUuid(),
-                        player.getUsername(),
-                        null
-                );
-                player.setTag(Tags.PLAYER_STATE, newState);
-                PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new VoiceStateUpdatedPacket(newState)));
-                this.sendPacket(player, new GroupChangedPacket(null, false));
+                this.setGroupState(player, null);
             }
         }
 
@@ -417,10 +479,7 @@ final class VoiceChatImpl implements VoiceChat {
             Group oldGroupObject = this.groupManager.getGroup(oldGroupId);
 
             this.groupManager.leaveGroup(player);
-            VoiceState updatedState = new VoiceState(false, false, player.getUuid(), player.getUsername(), null);
-            player.setTag(Tags.PLAYER_STATE, updatedState);
-            PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new VoiceStateUpdatedPacket(updatedState)));
-            this.sendPacket(player, new GroupChangedPacket(null, false));
+            this.setGroupState(player, null);
             checkAndAutoRemoveGroup(oldGroupId);
             if (oldGroupObject != null) {
                 LOGGER.info(
@@ -457,8 +516,13 @@ final class VoiceChatImpl implements VoiceChat {
             }
         }
 
+        // this also removes the player from their old group
+        if (!this.groupManager.setGroup(player, newGroupId)) {
+            LOGGER.warn("Player {} failed to join group {}: group has been removed.", player.getUsername(), newGroupId);
+            return false;
+        }
+
         if (oldGroupId != null) {
-            this.groupManager.leaveGroup(player);
             Group oldGrpObjForLogging = this.groupManager.getGroup(oldGroupId);
             if (oldGrpObjForLogging != null) {
                 LOGGER.info(
@@ -472,11 +536,7 @@ final class VoiceChatImpl implements VoiceChat {
             }
         }
 
-        this.groupManager.setGroup(player, newGroupId);
-        VoiceState newState = new VoiceState(false, false, player.getUuid(), player.getUsername(), newGroupId);
-        player.setTag(Tags.PLAYER_STATE, newState);
-        PacketSendingUtils.broadcastPlayPacket(this.packetHandler.write(new VoiceStateUpdatedPacket(newState)));
-        this.sendPacket(player, new GroupChangedPacket(newGroupId, false));
+        this.setGroupState(player, newGroupId);
         LOGGER.info(
                 "Player {} joined group '{}' ({}) via managed set.",
                 player.getUsername(),
