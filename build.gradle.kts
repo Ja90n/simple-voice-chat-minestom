@@ -58,12 +58,14 @@ dependencies {
     errorprone("com.google.errorprone:error_prone_core:2.41.0")
 
     // testing
-    testImplementation(platform("org.junit:junit-bom:5.13.4"))
+    testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
+    testImplementation("net.minestom:testing:2026.10.07-26.2")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation("ch.qos.logback:logback-classic:1.5.18")
 }
 
 tasks.test {
     useJUnitPlatform()
+    systemProperty("minestom.inside-test", "true") // needed to create players without a real connection
 }

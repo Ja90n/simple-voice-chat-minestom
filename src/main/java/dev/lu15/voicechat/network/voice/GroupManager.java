@@ -7,6 +7,10 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
 
+/**
+ * Keeps track of all groups and their players.
+ * This is used by both the Minecraft threads and the voice thread, so every method is synchronized and only copies are returned.
+ */
 public class GroupManager {
 
     private final @NotNull Map<UUID, Group> groups = new HashMap<>();
@@ -15,69 +19,77 @@ public class GroupManager {
     private final @NotNull Map<UUID, String> groupPassword = new HashMap<>();
 
     @Nullable
-    public Group getGroup(Player player) {
+    public synchronized Group getGroup(Player player) {
         UUID groupId = this.playerGroups.get(player);
         return groupId != null ? this.groups.get(groupId) : null;
     }
 
     @Nullable
-    public Group getGroup(UUID group) {
+    public synchronized Group getGroup(UUID group) {
         return this.groups.get(group);
     }
 
-    public Collection<Group> getGroups() {
-        return Collections.unmodifiableCollection(this.groups.values());
+    public synchronized Collection<Group> getGroups() {
+        return List.copyOf(this.groups.values());
     }
 
     @Nullable
-    public List<Player> getPlayers(Group group) {
+    public synchronized List<Player> getPlayers(Group group) {
         return getPlayers(group.id());
     }
 
     @Nullable
-    public List<Player> getPlayers(UUID group) {
-        return this.groupPlayers.get(group);
+    public synchronized List<Player> getPlayers(UUID group) {
+        List<Player> players = this.groupPlayers.get(group);
+        return players != null ? List.copyOf(players) : null;
     }
 
-    public boolean hasGroup(UUID group) {
+    public synchronized boolean hasGroup(UUID group) {
         return this.groups.containsKey(group);
     }
 
-    public boolean hasGroup(Group group) {
+    public synchronized boolean hasGroup(Group group) {
         return this.groups.containsKey(group.id());
     }
 
     @Nullable
-    public String getPassword(Group group) {
+    public synchronized String getPassword(Group group) {
         return this.groupPassword.get(group.id());
     }
 
     @Nullable
-    public String getPassword(UUID group) {
+    public synchronized String getPassword(UUID group) {
         return this.groupPassword.get(group);
     }
 
-    public void createGroup(Group group, @Nullable String password) {
+    public synchronized void createGroup(Group group, @Nullable String password) {
         this.groupPassword.put(group.id(), password);
         this.groups.put(group.id(), group);
         this.groupPlayers.putIfAbsent(group.id(), new ArrayList<>());
     }
 
-    public void setGroup(Player player, Group group) {
-        setGroup(player, group.id());
+    public synchronized boolean setGroup(Player player, Group group) {
+        return setGroup(player, group.id());
     }
 
-    public void setGroup(Player player, UUID group) {
-        leaveGroup(player);
+    /**
+     * Moves a player to a group.
+     *
+     * @return false if the group does not exist (anymore), in which case the player stays in their current group
+     */
+    public synchronized boolean setGroup(Player player, UUID group) {
+        ArrayList<Player> players = this.groupPlayers.get(group);
+        if (players == null) return false;
 
-        ArrayList<Player> players = this.groupPlayers.computeIfAbsent(group, k -> new ArrayList<>());
+        leaveGroup(player);
         if (!players.contains(player)) {
             players.add(player);
         }
         this.playerGroups.put(player, group);
+        return true;
     }
 
-    public void leaveGroup(Player player) {
+    public synchronized void leaveGroup(Player player) {
         UUID groupId = this.playerGroups.remove(player);
         if (groupId != null) {
             ArrayList<Player> playersInGroup = this.groupPlayers.get(groupId);
@@ -87,11 +99,27 @@ public class GroupManager {
         }
     }
 
-    public void removeGroup(Group group) {
+    /**
+     * Removes a group if it is not persistent and does not have any players.
+     *
+     * @return whether the group has been removed
+     */
+    public synchronized boolean removeGroupIfAbandoned(UUID groupId) {
+        Group group = this.groups.get(groupId);
+        if (group == null || group.persistent()) return false;
+
+        List<Player> players = this.groupPlayers.get(groupId);
+        if (players != null && !players.isEmpty()) return false;
+
+        removeGroup(groupId);
+        return true;
+    }
+
+    public synchronized void removeGroup(Group group) {
         removeGroup(group.id());
     }
 
-    public void removeGroup(UUID groupId) {
+    public synchronized void removeGroup(UUID groupId) {
         if (!this.groups.containsKey(groupId)) {
             return;
         }

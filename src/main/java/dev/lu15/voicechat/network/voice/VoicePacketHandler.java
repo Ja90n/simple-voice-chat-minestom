@@ -37,7 +37,12 @@ public final class VoicePacketHandler {
         this.suppliers.set(id, (NetworkBuffer.Type<VoicePacket<?>>) supplier);
     }
 
-    public @Nullable VoicePacket<?> read(@NotNull RawPacket packet) throws Exception {
+    /**
+     * A decrypted packet, together with the player whose secret was used to encrypt it.
+     */
+    public record ReceivedPacket(@NotNull Player sender, @NotNull VoicePacket<?> packet) {}
+
+    public @Nullable ReceivedPacket read(@NotNull RawPacket packet) throws Exception {
         byte[] data = packet.data();
         NetworkBuffer outer = NetworkBuffer.wrap(data, 0, data.length);
 
@@ -46,7 +51,7 @@ public final class VoicePacketHandler {
         Player player = MinecraftServer.getConnectionManager().getOnlinePlayerByUuid(outer.read(NetworkBuffer.UUID));
         if (player == null || !player.isOnline()) return null; // player has disconnected
 
-        Secret secret = SecretUtilities.getSecret(player.getUuid());
+        Secret secret = SecretUtilities.getSecret(player);
         if (secret == null) throw new IllegalStateException("no secret for player");
 
         byte[] decrypted = secret.decrypt(outer.read(NetworkBuffer.BYTE_ARRAY));
@@ -56,7 +61,7 @@ public final class VoicePacketHandler {
         NetworkBuffer.Type<VoicePacket<?>> supplier = this.suppliers.get(id);
         if (supplier == null) throw new IllegalStateException("invalid packet id");
 
-        return supplier.read(buffer);
+        return new ReceivedPacket(player, supplier.read(buffer));
     }
 
     public <T extends VoicePacket<T>> byte @NotNull [] write(@NotNull Player player, @NotNull T packet) {

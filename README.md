@@ -14,7 +14,7 @@ with the 26.2 support and AES/GCM `Secret` rework of [mudkjp's fork](https://git
 - [x] Groups (including managed groups and group events)
 - [x] Customisation
   - [x] Codec
-  - [x] Distance
+  - [x] Distance (including whispering)
   - [x] MTU
   - [x] Keepalive
   - [x] Recording
@@ -94,6 +94,7 @@ VoiceChat voicechat = VoiceChat.builder("0.0.0.0", 21000) // create a new voice 
         .mtu(1024) // Set the mtu of the voice server. This is used determine the largest size of a packet.
         .groups(true) // Enable groups
         .recording(true) // Allow clients to record
+        .whisperDistance(24) // Set how far whispering players can be heard. This is half of the distance by default.
         .publicAddress("voice.example.org:30000") // Set the public address of the voice server. This is used to tell clients where to connect to.
         .enable(); // Start the server
 ```
