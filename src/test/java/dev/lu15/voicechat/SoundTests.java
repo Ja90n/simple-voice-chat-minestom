@@ -81,6 +81,23 @@ final class SoundTests extends VoiceChatTest {
     }
 
     @Test
+    void whisperingIsOnlyHeardFromHalfTheDistance() throws Exception {
+        TestClient speaker = this.connect("speaker");
+        TestClient close = this.connect("close", new Pos(20, 0, 0));
+        TestClient further = this.connect("further", new Pos(30, 0, 0));
+
+        speaker.sendVoice(new MicrophonePacket(AUDIO, 1, true));
+        assertTrue(speaker.authenticate());
+
+        PlayerSoundPacket sound = assertInstanceOf(PlayerSoundPacket.class, close.receivedSounds().getFirst());
+        assertEquals(24, sound.distance());
+        assertHearsNothing(further);
+
+        speaker.speak(AUDIO);
+        assertHearsProximity(further, speaker);
+    }
+
+    @Test
     void playersThatDisabledVoiceChatHearNothing() throws Exception {
         TestClient speaker = this.connect("speaker");
         TestClient listener = this.connect("listener");

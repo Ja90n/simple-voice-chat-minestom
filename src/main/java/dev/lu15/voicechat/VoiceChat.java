@@ -112,6 +112,15 @@ public sealed interface VoiceChat permits VoiceChatImpl {
         @NotNull Builder distance(int distance);
 
         /**
+         * Set the distance whispering players can be heard from.
+         * By default, this is half of the voice distance.
+         *
+         * @param whisperDistance the distance whispering players can be heard from.
+         * @return this builder
+         */
+        @NotNull Builder whisperDistance(int whisperDistance);
+
+        /**
          * Enables/Disables the use of groups on the server.
          * By default, this is set to false.
          *
@@ -121,7 +130,8 @@ public sealed interface VoiceChat permits VoiceChatImpl {
         @NotNull Builder groups(boolean enabled);
 
         /**
-         * Set the keepalive delay for the server.
+         * Set the keepalive delay for the server in milliseconds.
+         * Voice connections time out after ten times this delay.
          * By default, this is set to 1000.
          *
          * @param keepalive used to determine what the keepalive delay should be set to.

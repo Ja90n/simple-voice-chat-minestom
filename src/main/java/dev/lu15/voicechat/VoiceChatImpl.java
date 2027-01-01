@@ -59,6 +59,7 @@ final class VoiceChatImpl implements VoiceChat {
                           @NotNull Codec codec,
                           boolean groups,
                           int distance,
+                          int whisperDistance,
                           int keepalive,
                           boolean recording) {
         this.port = port;
@@ -79,6 +80,8 @@ final class VoiceChatImpl implements VoiceChat {
                 this.groupManager,
                 port,
                 distance,
+                whisperDistance,
+                keepalive,
                 player -> this.setDisconnected(player, false),
                 this::reconnect
         );
@@ -275,6 +278,9 @@ final class VoiceChatImpl implements VoiceChat {
                 packet.type()
         );
 
+        // creating a group also moves the player out of their current group
+        if (!this.callLeaveEvent(player, playerVoiceState.group())) return;
+
         PlayerCreateGroupEvent event = new PlayerCreateGroupEvent(player, prospectiveGroup);
         EventDispatcher.callCancellable(
                 event, () -> {
@@ -290,31 +296,31 @@ final class VoiceChatImpl implements VoiceChat {
 
     private void handle(@NotNull Player player, @NotNull LeaveGroupPacket packet) {
         VoiceState playerVoiceState = player.getTag(Tags.PLAYER_STATE);
-        if (playerVoiceState == null || playerVoiceState.disabled()) return;
+        if (playerVoiceState == null || playerVoiceState.group() == null) return;
 
-        UUID currentGroupId = playerVoiceState.group();
-        if (currentGroupId == null) return;
+        // setting the group to null also removes the old group if needed
+        if (this.callLeaveEvent(player, playerVoiceState.group())) setPlayerManagedGroup(player, null, null);
+    }
 
-        Group currentGroupObject = this.groupManager.getGroup(currentGroupId);
-        if (currentGroupObject == null) {
-            // Should not happen if state is consistent, but handle defensively
-            setPlayerManagedGroup(player, null, null); // Force remove from (ghost) group
-            return;
-        }
+    /**
+     * Calls the leave event if the player is in a group.
+     *
+     * @return whether the player is allowed to leave
+     */
+    private boolean callLeaveEvent(@NotNull Player player, @Nullable UUID groupId) {
+        Group group = groupId != null ? this.groupManager.getGroup(groupId) : null;
+        if (group == null) return true;
 
-        PlayerLeaveGroupEvent event = new PlayerLeaveGroupEvent(player, currentGroupObject);
-        EventDispatcher.callCancellable(
-                event, () -> {
-                    // Setting group to null will trigger leaving logic, including auto-removal of old group if needed
-                    setPlayerManagedGroup(player, null, null);
-                }
-        );
+        PlayerLeaveGroupEvent event = new PlayerLeaveGroupEvent(player, group);
+        EventDispatcher.call(event);
+        return !event.isCancelled();
     }
 
     private void handle(@NotNull Player player, @NotNull JoinGroupPacket packet) {
         VoiceState playerVoiceState = player.getTag(Tags.PLAYER_STATE);
         if (playerVoiceState == null || playerVoiceState.disabled()) return;
 
+        if (packet.group().equals(playerVoiceState.group())) return;
         if (!this.groupManager.hasGroup(packet.group())) return;
 
         Group targetGroup = this.groupManager.getGroup(packet.group());
@@ -328,6 +334,8 @@ final class VoiceChatImpl implements VoiceChat {
                 return;
             }
         }
+
+        if (!this.callLeaveEvent(player, playerVoiceState.group())) return;
 
         PlayerJoinGroupEvent event = new PlayerJoinGroupEvent(player, targetGroup);
         EventDispatcher.callCancellable(event, () -> setPlayerManagedGroup(player, packet.group(), packet.password()));
@@ -466,11 +474,6 @@ final class VoiceChatImpl implements VoiceChat {
             LOGGER.warn("Player {} group set attempt failed: no voice state.", player.getUsername());
             return false;
         }
-        if (currentVoiceState.disabled()) {
-            LOGGER.warn("Player {} group set attempt failed: voice chat disabled.", player.getUsername());
-            return false;
-        }
-
         UUID oldGroupId = currentVoiceState.group();
 
         if (newGroupId == null) {
@@ -492,6 +495,12 @@ final class VoiceChatImpl implements VoiceChat {
                 LOGGER.info("Player {} left (ghost) group {} via managed set.", player.getUsername(), oldGroupId);
             }
             return true;
+        }
+
+        // players that disabled voice chat can leave their group, but not join another one
+        if (currentVoiceState.disabled()) {
+            LOGGER.warn("Player {} group set attempt failed: voice chat disabled.", player.getUsername());
+            return false;
         }
 
         if (Objects.equals(oldGroupId, newGroupId)) return true;
@@ -557,6 +566,7 @@ final class VoiceChatImpl implements VoiceChat {
         private int mtu = 1024;
         private @NotNull Codec codec = Codec.VOIP;
         private int distance = 48;
+        private @Nullable Integer whisperDistance;
         private boolean groups;
         private int keepalive = 1000;
         private boolean recording;
@@ -603,6 +613,7 @@ final class VoiceChatImpl implements VoiceChat {
                     this.codec,
                     this.groups,
                     this.distance,
+                    this.whisperDistance != null ? this.whisperDistance : this.distance / 2,
                     this.keepalive,
                     this.recording
             );
@@ -623,6 +634,12 @@ final class VoiceChatImpl implements VoiceChat {
         @Override
         public @NotNull Builder distance(int distance) {
             this.distance = distance;
+            return this;
+        }
+
+        @Override
+        public @NotNull Builder whisperDistance(int whisperDistance) {
+            this.whisperDistance = whisperDistance;
             return this;
         }
 

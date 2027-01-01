@@ -35,7 +35,11 @@ abstract class VoiceChatTest {
         this.env = env;
         this.instance = env.createFlatInstance();
         this.port = TestClient.freeUdpPort();
-        this.voicechat = VoiceChat.builder("127.0.0.1", this.port).groups(true).enable();
+        this.voicechat = this.configure(VoiceChat.builder("127.0.0.1", this.port)).enable();
+    }
+
+    protected VoiceChat.Builder configure(VoiceChat.Builder builder) {
+        return builder.groups(true);
     }
 
     @AfterEach

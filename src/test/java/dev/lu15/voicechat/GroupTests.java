@@ -16,6 +16,7 @@ import net.minestom.testing.Collector;
 import net.minestom.testing.EnvTest;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -202,6 +203,70 @@ final class GroupTests extends VoiceChatTest {
         client.sendMessage(new LeaveGroupPacket());
 
         assertEquals(group.id(), state(client).group());
+    }
+
+    @Test
+    void disabledPlayerCanLeaveTheirGroup() throws Exception {
+        TestClient client = this.connect("client");
+        Group group = this.create(null, false);
+        client.sendMessage(new JoinGroupPacket(group.id(), null));
+        client.sendMessage(new UpdateStatePacket(true));
+
+        client.sendMessage(new LeaveGroupPacket());
+
+        assertNull(state(client).group());
+        assertTrue(state(client).disabled());
+        assertTrue(this.voicechat.getManagedGroups().isEmpty());
+    }
+
+    @Test
+    void disabledPlayerCanBeRemovedFromTheirGroup() throws Exception {
+        TestClient client = this.connect("client");
+        Group group = this.create(null, false);
+        client.sendMessage(new JoinGroupPacket(group.id(), null));
+        client.sendMessage(new UpdateStatePacket(true));
+
+        assertTrue(this.voicechat.setPlayerManagedGroup(client.player, null, null));
+
+        assertNull(state(client).group());
+        assertTrue(state(client).disabled());
+    }
+
+    @Test
+    void switchingGroupsCallsTheLeaveEventBeforeTheJoinEvent() throws Exception {
+        TestClient client = this.connect("client");
+        Group first = this.create(null, true);
+        Group second = this.create(null, true);
+        client.sendMessage(new JoinGroupPacket(first.id(), null));
+        List<String> events = new ArrayList<>();
+        this.env.process().eventHandler()
+                .addListener(PlayerLeaveGroupEvent.class, event -> events.add("leave " + event.getGroup().id()))
+                .addListener(PlayerJoinGroupEvent.class, event -> events.add("join " + event.getGroup().id()))
+                .addListener(PlayerCreateGroupEvent.class, event -> events.add("create"));
+
+        client.sendMessage(new JoinGroupPacket(second.id(), null));
+        client.sendMessage(new JoinGroupPacket(second.id(), null)); // already in this group
+        client.sendMessage(new CreateGroupPacket("name", null, Group.Type.NORMAL));
+
+        assertEquals(
+                List.of("leave " + first.id(), "join " + second.id(), "leave " + second.id(), "create"),
+                events
+        );
+    }
+
+    @Test
+    void cancelledLeaveEventPreventsSwitchingGroups() throws Exception {
+        TestClient client = this.connect("client");
+        Group first = this.create(null, true);
+        Group second = this.create(null, true);
+        client.sendMessage(new JoinGroupPacket(first.id(), null));
+        this.env.process().eventHandler().addListener(PlayerLeaveGroupEvent.class, event -> event.setCancelled(true));
+
+        client.sendMessage(new JoinGroupPacket(second.id(), null));
+        client.sendMessage(new CreateGroupPacket("name", null, Group.Type.NORMAL));
+
+        assertEquals(first.id(), state(client).group());
+        assertEquals(2, this.voicechat.getManagedGroups().size());
     }
 
     @Test

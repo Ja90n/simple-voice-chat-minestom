@@ -48,6 +48,8 @@ public final class VoiceServer {
     private final @NotNull GroupManager groupManager;
     private final int port;
     private final int distance;
+    private final int whisperDistance;
+    private final int keepalive;
     private final @NotNull Consumer<Player> connectHandler;
     private final @NotNull Consumer<Player> timeoutHandler;
 
@@ -64,12 +66,16 @@ public final class VoiceServer {
                        @NotNull GroupManager groupManager,
                        int port,
                        int distance,
+                       int whisperDistance,
+                       int keepalive,
                        @NotNull Consumer<Player> connectHandler,
                        @NotNull Consumer<Player> timeoutHandler) {
         this.voiceChat = voiceChat;
         this.address = address;
         this.port = port;
         this.distance = distance;
+        this.whisperDistance = whisperDistance;
+        this.keepalive = keepalive;
         this.groupManager = groupManager;
         this.connectHandler = connectHandler;
         this.timeoutHandler = timeoutHandler;
@@ -82,6 +88,7 @@ public final class VoiceServer {
      * Forgets the voice connection of a player, they will have to authenticate again.
      */
     public void disconnect(@NotNull Player player) {
+        player.removeTag(Tags.VOICE_READY);
         SocketAddress address = player.getAndSetTag(Tags.VOICE_CLIENT, null);
         if (address != null) this.connections.remove(address, player);
     }
@@ -127,8 +134,7 @@ public final class VoiceServer {
         while (this.running) {
             try {
                 long keepAliveTime = System.currentTimeMillis();
-                if (keepAliveTime - this.lastKeepAlive > 1000) {
-                    // todo: make this configurable
+                if (keepAliveTime - this.lastKeepAlive > this.keepalive) {
                     this.checkKeepAlives();
                     this.lastKeepAlive = keepAliveTime;
                 }
@@ -207,7 +213,7 @@ public final class VoiceServer {
         long time = System.currentTimeMillis();
 
         this.connections.forEach((address, player) -> {
-            if (time - player.getTag(Tags.LAST_KEEP_ALIVE) > 1000 * 10) { // todo: make this configurable
+            if (time - player.getTag(Tags.LAST_KEEP_ALIVE) > this.keepalive * 10L) { // clients use the same timeout
                 LOGGER.info("voice connection of player {} timed out", player.getUsername());
                 this.connections.remove(address, player);
                 this.disconnect(player);
@@ -245,6 +251,9 @@ public final class VoiceServer {
         this.write(player, new KeepAlivePacket());
         this.write(player, new YeaImHerePacket());
 
+        // clients repeat this packet until they receive the response, which can get lost
+        if (player.getAndSetTag(Tags.VOICE_READY, true) != null) return;
+
         Set<VoiceState> states = this.connections.values().stream()
                 .filter(p -> !p.equals(player))
                 .filter(p -> p.hasTag(Tags.PLAYER_STATE))
@@ -260,7 +269,11 @@ public final class VoiceServer {
     }
 
     private void handle(@NotNull Player player, @NotNull MicrophonePacket packet) {
-        PlayerMicrophoneEvent event = new PlayerMicrophoneEvent(player, packet.data(), this.distance);
+        PlayerMicrophoneEvent event = new PlayerMicrophoneEvent(
+                player,
+                packet.data(),
+                packet.whispering() ? this.whisperDistance : this.distance
+        );
         VoiceState state = player.getTag(Tags.PLAYER_STATE);
         if (state == null) return;
 

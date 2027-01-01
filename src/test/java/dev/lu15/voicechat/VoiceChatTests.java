@@ -1,6 +1,7 @@
 package dev.lu15.voicechat;
 
 import dev.lu15.voicechat.event.PlayerHandshakeVoiceChatEvent;
+import dev.lu15.voicechat.event.PlayerJoinVoiceChatEvent;
 import dev.lu15.voicechat.network.minecraft.Category;
 import dev.lu15.voicechat.network.minecraft.Group;
 import dev.lu15.voicechat.network.minecraft.VoiceState;
@@ -22,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -126,6 +128,29 @@ final class VoiceChatTests extends VoiceChatTest {
                 List.of(state(other)),
                 VoiceStatesUpdatedPacket.SERIALIZER.read(NetworkBuffer.wrap(data, 0, data.length)).states()
         );
+    }
+
+    @Test
+    void joinEventIsCalledOncePerConnection() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        this.env.process().eventHandler().addListener(PlayerJoinVoiceChatEvent.class, event -> calls.incrementAndGet());
+        TestClient client = this.connect("client");
+
+        // clients repeat this until they receive a response, which can get lost
+        for (int i = 0; i < 2; i++) {
+            client.sendVoice(new YouHereBroPacket());
+            assertTrue(client.receivesVoice(YEA_IM_HERE));
+        }
+        assertTrue(client.authenticate());
+        assertEquals(1, calls.get());
+
+        client.sendMessage(new HandshakePacket(VoiceChat.COMPATIBILITY_VERSION));
+        client.changeAddress();
+        assertTrue(client.authenticate());
+        client.sendVoice(new YouHereBroPacket());
+        assertTrue(client.receivesVoice(YEA_IM_HERE));
+        assertTrue(client.authenticate());
+        assertEquals(2, calls.get());
     }
 
     @Test
